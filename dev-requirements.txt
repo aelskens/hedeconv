@@ -1,0 +1,6 @@
+black
+pylint
+pytest
+twine
+matplotlib
+scikit-image
