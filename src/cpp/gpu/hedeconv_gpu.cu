@@ -12,24 +12,32 @@
  * involves a global reduction (covariance) + 3x3 eigen-decomposition and is
  * called only once per image.  Everything else — which dominates runtime —
  * runs on the GPU.
+ *
+ * Memory transfer strategy
+ * ────────────────────────
+ * The only host↔device traffic per call is:
+ *   H→D  rgb_in          (input, unavoidable)
+ *   D→H  od (subset)     (stain-matrix estimation needs the OD values)
+ *   D→H  stainc, stain   (caller-visible outputs)
+ *
+ * Quantile computation for the rescale step (step 5) stays fully on-device
+ * using Thrust — no intermediate D→H copy of the full stainc buffer.
  */
 
 #include "hedeconv_gpu.h"
-#include "../math_utils.h"    // eigen3x3_sym, solve3x3 (CPU side, called once)
+#include "../math_utils.h"       // eigen3x3_sym, solve3x3 (CPU, called once)
+#include "../cpu/hedeconv_cpu.h" // cpu_od2stain_mat
 
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include <thrust/device_vector.h>
 #include <thrust/sort.h>
 #include <thrust/transform.h>
-#include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
 
 #include <cmath>
 #include <vector>
 #include <stdexcept>
-#include <algorithm>
-#include <numeric>
 
 // ---------------------------------------------------------------------------
 // Helper macros
@@ -42,6 +50,12 @@
                                      + cudaGetErrorString(err));                \
         }                                                                       \
     } while (0)
+
+// Named constants shared with the CPU path (avoids magic numbers in two files)
+static constexpr float kHaemLo    = -0.1082f;
+static constexpr float kHaemHi    =  1.627f;
+static constexpr float kQuantileLo =  0.005f;  // 0.5th percentile
+static constexpr float kQuantileHi =  0.995f;  // 99.5th percentile
 
 // ---------------------------------------------------------------------------
 // Kernel 1: RGB → Optical Density
@@ -56,19 +70,20 @@ __global__ void kernel_rgb2od(const float* __restrict__ rgb,
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    od[i*3+0] = -__logf((rgb[i*3+0] + 1.f) / w0);
-    od[i*3+1] = -__logf((rgb[i*3+1] + 1.f) / w1);
-    od[i*3+2] = -__logf((rgb[i*3+2] + 1.f) / w2);
+    od[i*3+0] = -logf((rgb[i*3+0] + 1.f) / w0);
+    od[i*3+1] = -logf((rgb[i*3+1] + 1.f) / w1);
+    od[i*3+2] = -logf((rgb[i*3+2] + 1.f) / w2);
 }
 
 // ---------------------------------------------------------------------------
 // Kernel 2: OD → stain concentrations
 //   stainc[i] = A_inv * od[i]   (3x3 matrix stored in constant memory)
-// ---------------------------------------------------------------------------
-__constant__ float c_A_inv[9];  // column-major 3x3 inverse stain matrix
-
-// c_A_inv stored row-major: element [row, col] = c_A_inv[row*3 + col]
+//
+// c_A_inv layout: element [row, col] = c_A_inv[row*3 + col]
 // stainc[row] = A_inv[row,0]*o0 + A_inv[row,1]*o1 + A_inv[row,2]*o2
+// ---------------------------------------------------------------------------
+__constant__ float c_A_inv[9];  // row-major 3x3 inverse stain matrix
+
 __global__ void kernel_od2stainc(const float* __restrict__ od,
                                   float*       __restrict__ stainc,
                                   int                      N)
@@ -101,14 +116,42 @@ __global__ void kernel_stainc2stain(const float* __restrict__ stainc,
 }
 
 // ---------------------------------------------------------------------------
-// GPU-side white estimation
-// Simple: sort per-channel and take ceil of mean of top-1% pixels by average brightness
-// We use Thrust for the sort.
+// On-device quantile via Thrust
+//
+// Gathers every 3rd element (channel `ch` from interleaved stainc), sorts a
+// copy on-device, then returns the value at the requested fractional index.
+// Only 4 bytes cross the bus (the single quantile float).
 // ---------------------------------------------------------------------------
-static void gpu_estimate_white(const float* d_rgb, int N, float* white) {
-    // Compute per-pixel average brightness on device → find 99th percentile → mean of bright pixels
-    thrust::device_vector<float> d_bright(N);
+static float device_quantile(const float* d_stainc, int N, int ch, float q)
+{
+    thrust::device_vector<float> d_chan(N);
+    thrust::transform(
+        thrust::counting_iterator<int>(0),
+        thrust::counting_iterator<int>(N),
+        d_chan.begin(),
+        [d_stainc, ch] __device__ (int i) { return d_stainc[i*3 + ch]; }
+    );
 
+    thrust::device_vector<float> d_sorted = d_chan;  // copy, then sort
+    thrust::sort(d_sorted.begin(), d_sorted.end());
+
+    int idx = max(0, min(N - 1, (int)(q * (N - 1))));
+    return d_sorted[idx];  // single scalar D→H transfer
+}
+
+// ---------------------------------------------------------------------------
+// White estimation: fully on-device except for the final 3-float result.
+//
+// Algorithm:
+//   1. Compute per-pixel average brightness (mean of 3 channels).
+//   2. Find the 99th-percentile brightness threshold (Thrust sort on copy).
+//   3. For each channel, compute the mean of pixels above that threshold
+//      via transform_reduce — stays on device, only 3 floats come back.
+// ---------------------------------------------------------------------------
+static void gpu_estimate_white(const float* d_rgb, int N, float* white)
+{
+    // Step 1 & 2: per-pixel brightness → 99th-percentile threshold
+    thrust::device_vector<float> d_bright(N);
     thrust::transform(
         thrust::counting_iterator<int>(0),
         thrust::counting_iterator<int>(N),
@@ -121,38 +164,36 @@ static void gpu_estimate_white(const float* d_rgb, int N, float* white) {
     thrust::device_vector<float> d_bright_sorted = d_bright;
     thrust::sort(d_bright_sorted.begin(), d_bright_sorted.end());
 
-    int idx = (int)(0.99f * (N-1));
-    float thresh = d_bright_sorted[idx];
+    int thresh_idx = max(0, min(N - 1, (int)(0.99f * (N - 1))));
+    float thresh = d_bright_sorted[thresh_idx];  // 4-byte D→H
 
-    // Sum channels for pixels above threshold
-    // Use a simple transform-reduce approach
-    thrust::device_vector<float> d_sums(3, 0.f);
-    thrust::device_vector<long>  d_cnt(1, 0L);
-
-    // For simplicity, copy to host for the reduction (only ~1% of pixels)
-    std::vector<float> h_rgb(N*3);
-    CUDA_CHECK(cudaMemcpy(h_rgb.data(), d_rgb, N*3*sizeof(float), cudaMemcpyDeviceToHost));
-    float h_thresh = thresh;
-
-    double sum[3] = {0,0,0}; long cnt = 0;
-    for (int i = 0; i < N; ++i) {
-        float br = (h_rgb[i*3+0]+h_rgb[i*3+1]+h_rgb[i*3+2])/3.f;
-        if (br >= h_thresh) {
-            sum[0]+=h_rgb[i*3+0]; sum[1]+=h_rgb[i*3+1]; sum[2]+=h_rgb[i*3+2]; ++cnt;
-        }
+    // Step 3: per-channel mean of bright pixels, fully on-device
+    for (int ch = 0; ch < 3; ++ch) {
+        // Pair<channel_value, indicator> → reduce
+        // Use transform_reduce: map each pixel to (value * is_bright, is_bright),
+        // accumulate with a custom binary op, then divide at the end.
+        // For clarity, use two separate reductions (sum of values, count).
+        float ch_sum = thrust::transform_reduce(
+            thrust::counting_iterator<int>(0),
+            thrust::counting_iterator<int>(N),
+            [d_rgb, d_bright, ch, thresh] __device__ (int i) -> float {
+                return (d_bright[i] >= thresh) ? d_rgb[i*3 + ch] : 0.f;
+            },
+            0.f,
+            thrust::plus<float>()
+        );
+        int ch_cnt = thrust::transform_reduce(
+            thrust::counting_iterator<int>(0),
+            thrust::counting_iterator<int>(N),
+            [d_bright, thresh] __device__ (int i) -> int {
+                return (d_bright[i] >= thresh) ? 1 : 0;
+            },
+            0,
+            thrust::plus<int>()
+        );
+        white[ch] = (ch_cnt > 0) ? std::ceil(ch_sum / ch_cnt) : 255.f;
     }
-    if (cnt == 0) { white[0]=white[1]=white[2]=255.f; return; }
-    white[0] = std::ceil(sum[0]/cnt);
-    white[1] = std::ceil(sum[1]/cnt);
-    white[2] = std::ceil(sum[2]/cnt);
 }
-
-// ---------------------------------------------------------------------------
-// od2stain_mat — CPU implementation reused from cpu/hedeconv_cpu.cpp
-// (declared via its header so we can link it in)
-#include "../cpu/hedeconv_cpu.h"
-// ---------------------------------------------------------------------------
-
 
 // ---------------------------------------------------------------------------
 // Top-level GPU pipeline
@@ -163,16 +204,18 @@ bool gpu_available() {
 }
 
 void gpu_deconvolve(const float* h_rgb,      // host [H*W x 3]
-                    float*       h_stainc,   // host [H*W x 3]
-                    float*       h_stain,    // host [H*W x 3]
+                    float*       h_stainc,   // host [H*W x 3]  (output)
+                    float*       h_stain,    // host [H*W x 3]  (output)
                     int          H,
                     int          W,
                     const float* white_in,   // host [3] or nullptr
                     float        alpha,
                     float        beta)
 {
-    int N = H * W;
-    size_t bytes3 = (size_t)N * 3 * sizeof(float);
+    const int N = H * W;
+    const size_t bytes3 = (size_t)N * 3 * sizeof(float);
+    constexpr int kBlockSize = 256;
+    const int grid = (N + kBlockSize - 1) / kBlockSize;
 
     // --- Allocate device memory ---
     float *d_rgb = nullptr, *d_od = nullptr, *d_stainc = nullptr, *d_stain = nullptr;
@@ -184,85 +227,87 @@ void gpu_deconvolve(const float* h_rgb,      // host [H*W x 3]
     // --- Copy input to device ---
     CUDA_CHECK(cudaMemcpy(d_rgb, h_rgb, bytes3, cudaMemcpyHostToDevice));
 
-    // --- 1. White estimation ---
+    // --- Step 1: White estimation ---
     float white[3];
     if (white_in) {
-        white[0]=white_in[0]; white[1]=white_in[1]; white[2]=white_in[2];
+        white[0] = white_in[0]; white[1] = white_in[1]; white[2] = white_in[2];
     } else {
         gpu_estimate_white(d_rgb, N, white);
     }
 
-    // --- 2. RGB → OD (GPU kernel) ---
-    constexpr int BS = 256;
-    int grid = (N + BS - 1) / BS;
-    kernel_rgb2od<<<grid, BS>>>(d_rgb, d_od, N, white[0], white[1], white[2]);
+    // --- Step 2: RGB → OD (GPU) ---
+    kernel_rgb2od<<<grid, kBlockSize>>>(d_rgb, d_od, N, white[0], white[1], white[2]);
     CUDA_CHECK(cudaGetLastError());
 
-    // --- 3. Stain matrix estimation (CPU: needs global reduction + eigen) ---
+    // d_rgb is no longer needed — free early to reduce peak device memory
+    cudaFree(d_rgb);
+    d_rgb = nullptr;
+
+    // --- Step 3: Stain matrix estimation (CPU) ---
+    // od2stain_mat is a global reduction + 3x3 eigen-decomp; runs once per image.
+    // The D→H copy here is unavoidable; moving it to GPU would require a
+    // device-side covariance kernel and is not worth the complexity.
     std::vector<float> h_od(N * 3);
     CUDA_CHECK(cudaMemcpy(h_od.data(), d_od, bytes3, cudaMemcpyDeviceToHost));
 
     float stain_mat[9];
     cpu_od2stain_mat(h_od.data(), N, alpha, beta, stain_mat);
 
-    // --- Pre-invert stain_mat and upload to constant memory ---
+    // Pre-invert stain_mat and upload to constant memory.
+    // solve3x3 returns column j of A_inv via x_j[row] = A_inv[row, j].
+    // Store row-major so the kernel can index as c_A_inv[row*3 + col].
     float A_inv[9];
     {
         using namespace hemath;
         float e0[3]={1,0,0}, e1[3]={0,1,0}, e2[3]={0,0,1};
         float x0[3], x1[3], x2[3];
-        solve3x3(stain_mat, e0, x0);
-        solve3x3(stain_mat, e1, x1);
-        solve3x3(stain_mat, e2, x2);
-        // x0/x1/x2 are columns 0/1/2 of A_inv; store row-major for the kernel
-        // A_inv_rowmajor[row*3 + col] = x_col[row]
-        for (int row=0;row<3;++row) {
+        solve3x3(stain_mat, e0, x0);  // x0 = A_inv[:,0]
+        solve3x3(stain_mat, e1, x1);  // x1 = A_inv[:,1]
+        solve3x3(stain_mat, e2, x2);  // x2 = A_inv[:,2]
+        for (int row = 0; row < 3; ++row) {
             A_inv[row*3+0] = x0[row];
             A_inv[row*3+1] = x1[row];
             A_inv[row*3+2] = x2[row];
         }
     }
-    CUDA_CHECK(cudaMemcpyToSymbol(c_A_inv, A_inv, 9*sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_A_inv, A_inv, 9 * sizeof(float)));
 
-    // --- 4. OD → stain concentrations (GPU kernel) ---
-    kernel_od2stainc<<<grid, BS>>>(d_od, d_stainc, N);
+    // --- Step 4: OD → stain concentrations (GPU) ---
+    kernel_od2stainc<<<grid, kBlockSize>>>(d_od, d_stainc, N);
     CUDA_CHECK(cudaGetLastError());
 
-    // --- 5. Compute rescale range (CPU, fast) ---
-    CUDA_CHECK(cudaMemcpy(h_stainc, d_stainc, bytes3, cudaMemcpyDeviceToHost));
-
+    // --- Step 5: Compute per-channel rescale bounds fully on-device ---
+    // Channel 0 (haematoxylin): fixed physiological range, no quantile needed.
+    // Channels 1, 2 (eosin / residual): 0.5th and 99.5th percentile.
     float lo_arr[3], scale_arr[3];
-    // Channel 0 (H): fixed range (-0.1082, 1.627)
-    lo_arr[0] = -0.1082f;
-    scale_arr[0] = 255.f / (1.627f - (-0.1082f));
-    // Channels 1,2: quantile 0.5% / 99.5%
+
+    lo_arr[0]    = kHaemLo;
+    scale_arr[0] = 255.f / (kHaemHi - kHaemLo);
+
     for (int ch = 1; ch < 3; ++ch) {
-        std::vector<float> chan(N);
-        for (int i = 0; i < N; ++i) chan[i] = h_stainc[i*3+ch];
-        int lo_idx = std::max(0, (int)(0.005f*(N-1)));
-        int hi_idx = std::min(N-1,(int)(0.995f*(N-1)));
-        std::nth_element(chan.begin(), chan.begin()+lo_idx, chan.end());
-        float lo = chan[lo_idx];
-        std::nth_element(chan.begin(), chan.begin()+hi_idx, chan.end());
-        float hi = chan[hi_idx];
+        float lo = device_quantile(d_stainc, N, ch, kQuantileLo);
+        float hi = device_quantile(d_stainc, N, ch, kQuantileHi);
         if (hi - lo < 1e-8f) hi = lo + 1e-8f;
-        lo_arr[ch] = lo;
+        lo_arr[ch]    = lo;
         scale_arr[ch] = 255.f / (hi - lo);
     }
-    CUDA_CHECK(cudaMemcpyToSymbol(c_lo,    lo_arr,    3*sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(c_scale, scale_arr, 3*sizeof(float)));
 
-    // Re-upload stainc to device (may have been modified by host readback)
-    CUDA_CHECK(cudaMemcpy(d_stainc, h_stainc, bytes3, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_lo,    lo_arr,    3 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_scale, scale_arr, 3 * sizeof(float)));
 
-    // --- 6. Stainc → stain image (GPU kernel) ---
-    kernel_stainc2stain<<<grid, BS>>>(d_stainc, d_stain, N);
+    // --- Step 6: Stainc → stain image (GPU) ---
+    kernel_stainc2stain<<<grid, kBlockSize>>>(d_stainc, d_stain, N);
     CUDA_CHECK(cudaGetLastError());
 
-    // --- Copy results back ---
+    // Synchronise before copying results back to host
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    // --- Copy results to host ---
     CUDA_CHECK(cudaMemcpy(h_stainc, d_stainc, bytes3, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(h_stain,  d_stain,  bytes3, cudaMemcpyDeviceToHost));
 
     // --- Cleanup ---
-    cudaFree(d_rgb); cudaFree(d_od); cudaFree(d_stainc); cudaFree(d_stain);
+    cudaFree(d_od);
+    cudaFree(d_stainc);
+    cudaFree(d_stain);
 }

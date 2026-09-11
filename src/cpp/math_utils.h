@@ -50,8 +50,9 @@ static inline void vec3_normalize(float* a) {
 // Uses Cardano's formula + Gram-Schmidt.
 void eigen3x3_sym(const float* M, float* eigvals, float* eigvecs);
 
-// Least-squares solve  A x = b  where A is 3x3 (column-major).
-// Solves via QR with Gram-Schmidt.
+// Solve  A x = b  where A is 3x3 column-major.
+// Uses Cramer's rule (exact for 3x3, no external dependencies).
+// Returns false if A is singular (|det| < 1e-12).
 bool solve3x3(const float* A, const float* b, float* x);
 
 } // namespace hemath

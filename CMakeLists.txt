@@ -39,14 +39,13 @@ if(HAS_CUDA)
         ${CPU_SOURCES}
         ${CPP_ROOT}/gpu/hedeconv_gpu.cu
     )
-    target_compile_definitions(hedeconv PRIVATE HEDECONV_HAS_CUDA)
+    target_compile_definitions(hedeconv PUBLIC HEDECONV_HAS_CUDA)
     set_target_properties(hedeconv PROPERTIES
         CUDA_SEPARABLE_COMPILATION ON
         CUDA_ARCHITECTURES "60;70;75;80;86;89;90"
     )
     target_compile_options(hedeconv PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:
-            --use_fast_math
             -O3
             --generate-line-info
             --extended-lambda
